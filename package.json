@@ -6,7 +6,8 @@
     "dev": "next dev",
     "build": "next build",
     "start": "next start",
-    "lint": "next lint"
+    "lint": "next lint",
+    "press": "node press/site/build.mjs press/key.pem public/app"
   },
   "dependencies": {
     "@emotion/cache": "^11.13.5",
