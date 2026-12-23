@@ -157,7 +157,9 @@ function build(P, { sheet, fonts, allow, pages, now, href, go, photo }) {
     if (e.tagName === "A") { const g = P.goes[o.goes - 1]; if (g?.can === 0 && pages.includes(g.to)) { e.href = href(g.to); if (g.to === now) e.setAttribute("aria-current", "page"); e.addEventListener("click", v => { if (v.metaKey || v.ctrlKey || v.shiftKey || v.altKey || v.button) return; v.preventDefault(); go(g.to) }) } else if (g?.can && may(allow, g.can, g.to)) { e.href = g.to; if (g.can === CAN.download) e.download = "" } else console.warn("Blocked: not declared by this app:", g?.to) }
     for (const k of o.kids) e.append(make(k)); return e;
   };
-  size(); return { root: make(P.top), size, title: P.title };
+  // Browsers fill blank parts of a page with a flat color instead of drawing them, and on some screens that color doesn't match the rest. An invisible layer makes them draw it all.
+  const root = make(P.top); root.style.backgroundImage = "linear-gradient(#0000,#0000)";
+  size(); return { root, size, title: P.title };
 }
 
 /* ---- 6. running a whole set ---------------------------------------------------------------- */
