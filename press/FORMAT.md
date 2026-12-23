@@ -15,7 +15,7 @@ Every number after the total length must be 0. A reader refuses versions it does
 
 | Id | Section | Holds |
 | --- | --- | --- |
-| 1 | about | title, release number |
+| 1 | about | title, release number, description |
 | 2 | allow | what the app may do |
 | 3 | set | the other images it uses: kind, name, file, SHA-256 |
 | 4 | screen | a drawn app: memory, behavior, buttons, font |
@@ -37,11 +37,11 @@ A site needs one signature, on the cover (`site.png`), and the cover vouches for
 
 | Can | Means |
 | --- | --- |
-| 1 open | link to an address |
+| 1 open | link to an address, an email or a phone number |
 | 2 download | offer a file |
 | 3 time | run without being pressed |
 
-Anything not listed is refused. An address ending in `/` covers everything under it, and any other address must match exactly. Outside addresses must be https.
+Anything not listed is refused. An address ending in `/` covers everything under it, and any other address must match exactly. Outside addresses must be https. Emails (`mailto:`) and phone numbers (`tel:`) always have to match exactly.
 
 ## What version 0 doesn't do
 
@@ -49,3 +49,21 @@ Anything not listed is refused. An address ending in `/` covers everything under
 - The release number is recorded but not compared, so an old signed image still runs.
 - There is no way to retire a stolen key.
 - There is no repair data. One wrong number and the image is refused.
+
+## Changing an image
+
+`press/image.mjs` opens an image into plain values and writes it back. Opening and closing without a change gives the same bytes.
+
+```js
+import { open, save } from "./press/image.mjs";
+const home = await open("public/home.png");     // { page: { title, sizes, styles, top } }
+home.page.title = "Something else";
+save("public/home.png", home);
+```
+
+- `top` is the page: `{ tag, style, to, note, photo, hide, in }`, with text as plain strings inside `in`. `to` is `["page", "/contact"]`, `["open", address]` or `["download", address]`.
+- `styles` can carry `hover`, `link hover` and `here` (a link to the page you're on).
+- `sizes` is the math that fits the page to the window. `"$0"` means its first result. A new page can give plain rules instead, such as `{ title: { min: 44, vw: 6.4, max: 124 } }`, and use `"$title"`.
+- A new image has to be added to `set` in `public/site.png`, and a new address to `allow`.
+
+Then `npm run press` fingerprints everything and signs the cover.

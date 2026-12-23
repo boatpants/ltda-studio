@@ -1,0 +1,13 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "framework": null,
+  "installCommand": "",
+  "buildCommand": "",
+  "outputDirectory": "public",
+  "trailingSlash": false,
+  "rewrites": [
+    { "source": "/games/:name", "destination": "https://boatfred.vercel.app/games/:name/" },
+    { "source": "/games/:name/:path*", "destination": "https://boatfred.vercel.app/games/:name/:path*" },
+    { "source": "/:page([a-z0-9-]+)", "destination": "/:page.html" }
+  ]
+}
