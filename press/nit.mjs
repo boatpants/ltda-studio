@@ -1,7 +1,7 @@
 // Opens a nit into something that can be changed, and writes it back. Opening and closing changes nothing.
 import { deflateSync, deflateRawSync } from "node:zlib"; import { createHash, sign } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
-import { Bytes, readCover, unpack, picture, KIND, CAN, TAG, PICK, PROP } from "../public/transposer.js";
+import { Bytes, readCover, unpack, picture, KIND, CAN, TAG, PICK, PROP, SELF } from "../public/transposer.js";
 
 const u8 = v => { if (!Number.isInteger(v) || v < 0 || v > 255) throw Error(`${v} doesn't fit in one number`); return [v] }, u16 = v => { if (v > 65535) throw Error("too long"); return [v >> 8, v & 255] }, u24 = v => [v >> 16 & 255, v >> 8 & 255, v & 255];
 const i24 = v => { const n = Math.round(v * 1000); if (Math.abs(n) > 8388607) throw Error(`${v} is too big`); return u24(n < 0 ? n + 0x1000000 : n) };
@@ -56,7 +56,7 @@ function openPage(r) {
   const w = Array.from({ length: count }, () => r.i24() / 1000), words = r.list(r => r.str(), r.u16()), goes = r.list(r => [DO[r.u8()], r.str()]), styles = {};
   r.list(r => { const id = r.u8(), when = WHEN[r.u8()], set = r.list(r => [r.u8(), r.u8(), r.i24()]), s = styles["s" + id] ??= {}, to = when ? s[when] = {} : s;
     for (const [p, how, v] of set) { const k = PROPS[p], u = UNIT[p], pick = PICK[PROP[p][0]]; to[k] = how === 4 ? ["$" + (v >> 16 & 255), pick[v >> 8 & 255], pick[v & 255]] : how === 1 ? "$" + v / 1000 : u === "pick" ? pick[v / 1000] : u === "color" ? colors[v / 1000] : u === "font" ? "font " + v / 1000 : v / 1000 } });
-  const node = () => { const [tag, style, goesTo, hide] = r.take(4), word = r.u16(), kids = r.u8(); if (!tag) return words[word - 1]; const o = { tag: TAG[tag] }; if (style) o.style = "s" + style; if (goesTo) o.tag === "img" ? o.photo = goesTo : o.to = goes[goesTo - 1]; if (hide) o.hide = true; if (word) o.note = words[word - 1]; if (kids) o.in = Array.from({ length: kids }, node); return o };
+  const node = () => { const [tag, style, goesTo, hide] = r.take(4), word = r.u16(), kids = r.u8(); if (!tag) return words[word - 1]; const o = { tag: TAG[tag] }; if (style) o.style = "s" + style; if (goesTo) o.tag === "img" ? o.photo = goesTo === SELF ? "self" : goesTo : o.to = goes[goesTo - 1]; if (hide) o.hide = true; if (word) o.note = words[word - 1]; if (kids) o.in = Array.from({ length: kids }, node); return o };
   return { title, sizes: { n, w }, styles, top: node() };
 }
 function closePage({ title, sizes, styles, top }) {
@@ -67,7 +67,7 @@ function closePage({ title, sizes, styles, top }) {
     return typeof v === "string" ? [p, 1, ...i24(size(v))] : [p, 0, ...i24(v)] };
   const blocks = sn.flatMap((n, i) => WHEN.flatMap((w, id) => { const d = w ? styles[n][w] : Object.fromEntries(Object.entries(styles[n]).filter(([k]) => !WHEN.includes(k))); return d ? [[i + 1, id, ...list(Object.entries(d), decl)]] : [] }));
   const node = o => { if (typeof o === "string") return [0, 0, 0, 0, ...u16(once(words, o) + 1), 0]; const { tag, style, to, note, photo, hide, in: kids = [] } = o; if (style && !sn.includes(style)) throw Error("no such style: " + style); if (!TAG.includes(tag)) throw Error("no such element: " + tag);
-    return [TAG.indexOf(tag), style ? sn.indexOf(style) + 1 : 0, photo ?? (to ? once(goes, to) + 1 : 0), hide ? 1 : 0, ...u16(note ? once(words, note) + 1 : 0), ...u8(kids.length), ...kids.flatMap(node)] };
+    return [TAG.indexOf(tag), style ? sn.indexOf(style) + 1 : 0, (photo === "self" ? SELF : photo) ?? (to ? once(goes, to) + 1 : 0), hide ? 1 : 0, ...u16(note ? once(words, note) + 1 : 0), ...u8(kids.length), ...kids.flatMap(node)] };
   const tree = node(top); return Buffer.from([...str(title), ...list(colors, c => c), sizes.n.length - 1, ...sizes.n, ...sizes.w.flatMap(i24), ...u16(words.length), ...words.flatMap(str), ...list(goes, ([can, to]) => [DOES[can], ...str(to)]), ...u8(blocks.length), ...blocks.flat(), ...tree]);
 }
 // Sizes that depend on the window, for a new page. Each is { min, vw, max }, { vw }, a plain number, or { below, small, large }. Returns the multiply-and-add layers that work them out.

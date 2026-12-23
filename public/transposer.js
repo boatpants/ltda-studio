@@ -41,14 +41,21 @@ export async function take(source, key) {
           if (!await until(at + l.size)) throw new Cut(); const got = b.slice(at, at += l.size);
           if (hexOf(new Uint8Array(await crypto.subtle.digest("SHA-256", got))) !== l.hash) refuse(CHANGED); l.ok(await unpack(got, l.full));
         }
-        if (have > total || await until(total + 1)) refuse(CHANGED);
+        if (have > total || await until(total + 1)) refuse(CHANGED); return b.slice(0, total);
       } catch (e) { from.cancel().catch(() => { }); cover.layers.forEach(l => l.no(e)); throw e }
     })(); cover.whole.catch(() => { });
     return cover;
   } catch (e) { from.cancel().catch(() => { }); throw e }
 }
-// what a nit looks like as a picture: as square as it can be
+// What a nit looks like: as square as it can be. bitmap() holds the same pixels as a BMP, which every browser can show.
 export function picture(b) { const n = Math.ceil(b.length / 3), w = Math.ceil(Math.sqrt(n)); return { w, h: Math.ceil(n / w) } }
+export function bitmap(b) {
+  const { w, h } = picture(b), row = w * 3 + 3 & ~3, out = new Uint8Array(54 + row * h), v = new DataView(out.buffer);
+  out.set([66, 77]); v.setUint32(2, out.length, true); v.setUint32(10, 54, true); v.setUint32(14, 40, true); v.setInt32(18, w, true); v.setInt32(22, h, true); v.setUint16(26, 1, true); v.setUint16(28, 24, true); v.setUint32(34, row * h, true);
+  for (let i = 0; i < b.length; i++) { const p = i / 3 | 0; out[54 + (h - 1 - (p / w | 0)) * row + p % w * 3 + 2 - i % 3] = b[i] }
+  return new Blob([out], { type: "image/bmp" });
+}
+export const SELF = 255; // the photo number that means "this nit itself"
 
 /* ---- 2. what it may do -------------------------------------------------------------------- */
 // Not on the list means no. A rule ending in / covers everything under it; anything else must match exactly.
@@ -115,13 +122,13 @@ export function screen(canvas, data, allow) {
 export const TAG = ["", "main", "h1", "h2", "p", "nav", "a", "ul", "li", "img", "span", "br", "div"], EASE = "ease";
 export const PICK = {
   display: ["block", "flex", "grid", "inline-flex", "inline-block", "none"], "flex-direction": ["row", "column"], "align-items": ["stretch", "center", "flex-start"], "justify-content": ["flex-start", "center", "space-between"],
-  "text-transform": ["none", "uppercase"], "white-space": ["normal", "nowrap"], position: ["static", "relative", "absolute"], "object-fit": ["fill", "cover"], "flex-wrap": ["nowrap", "wrap"]
+  "text-transform": ["none", "uppercase"], "white-space": ["normal", "nowrap"], position: ["static", "relative", "absolute"], "object-fit": ["fill", "cover"], "flex-wrap": ["nowrap", "wrap"], "image-rendering": ["auto", "pixelated"]
 };
 // number: the property's id in the format. Only ever add to the end.
 export const PROP = [["display", "pick"], ["flex-direction", "pick"], ["align-items", "pick"], ["justify-content", "pick"], ["text-transform", "pick"], ["white-space", "pick"], ["position", "pick"], ["object-fit", "pick"],
 ["gap", "px"], ["padding", "px"], ["padding-left", "px"], ["padding-bottom", "px"], ["margin-top", "px"], ["margin-bottom", "px"], ["left", "px"], ["width", "px"], ["height", "px"], ["border-width", "px"], ["border-bottom-width", "px"], ["border-radius", "px"], ["font-size", "px"],
 ["width", "%"], ["min-height", "svh"], ["flex-basis", "ch"], ["max-width", "ch"], ["top", "em"], ["letter-spacing", "em"], ["line-height", ""], ["font-weight", ""], ["flex-shrink", ""], ["aspect-ratio", ""],
-["color", "color"], ["background-color", "color"], ["border-color", "color"], ["font-family", "font"], ["grid-template-columns", "columns"], ["transition", "fade"], ["min-width", "px"], ["flex-wrap", "pick"], ["row-gap", "px"]];
+["color", "color"], ["background-color", "color"], ["border-color", "color"], ["font-family", "font"], ["grid-template-columns", "columns"], ["transition", "fade"], ["min-width", "px"], ["flex-wrap", "pick"], ["row-gap", "px"], ["image-rendering", "pick"]];
 function openPage(b) {
   const r = new Bytes(b), P = { title: r.str(), colors: r.list(r => { const t = r.take(4); return `rgb(${t[0]} ${t[1]} ${t[2]} / ${t[3] / 255})` }) };
   const L = r.u8(), n = [...r.take(L + 1)]; P.layout = Array.from({ length: L }, (_, i) => { const a = n[i] + 1, c = n[i + 1]; return [Float64Array.from({ length: a * c }, () => r.i24() / 1000), a, c] });
@@ -169,7 +176,7 @@ export async function run({ nit, key, into, hash = false, say }) {
     sheet.replaceSync(`:host{display:block}canvas{display:block;margin:auto;width:min(100vw,100svh*${c.width / c.height})}`); shadow.replaceChildren(c); document.title = app.title; return app;
   }
   const fonts = Promise.all(of(KIND.font).map(async (l, i) => { const f = await l.data, r = new Bytes(f), weight = r.u16(), fall = r.str(), name = `app-font-${i}`; try { document.fonts.add(await new FontFace(name, r.take(f.length - r.p).slice().buffer, { weight: String(weight) }).load()) } catch { } return `${name},${fall}` })); fonts.catch(() => { });
-  const photo = async (img, i) => { const l = of(KIND.photo)[i - 1]; if (!l) return; try { if (!urls.has(l)) { const f = await l.data, type = ["image/webp", "image/jpeg", "image/png"][f[0]] ?? refuse(BROKEN); if (!urls.has(l)) urls.set(l, URL.createObjectURL(new Blob([f.subarray(1)], { type }))) } if (!dead) img.src = urls.get(l) } catch (e) { console.warn(problem(e)) } };
+  const photo = async (img, i) => { const l = i === SELF ? SELF : of(KIND.photo)[i - 1]; if (!l) return; try { if (l === SELF && !urls.has(l)) { const b = await app.whole; if (!urls.has(l)) urls.set(l, URL.createObjectURL(bitmap(b))) } if (!urls.has(l)) { const f = await l.data, type = ["image/webp", "image/jpeg", "image/png"][f[0]] ?? refuse(BROKEN); if (!urls.has(l)) urls.set(l, URL.createObjectURL(new Blob([f.subarray(1)], { type }))) } if (!dead) img.src = urls.get(l) } catch (e) { console.warn(problem(e)) } };
   const here = () => { const p = hash ? "/" + location.hash.slice(1) : location.pathname.replace(/(.)\/$/, "$1"); return of(KIND.page).find(l => l.name === p) ?? of(KIND.page)[0] }, href = to => hash ? "#" + to.slice(1) : to;
   const show = async () => { const mine = ++turn, at = here(), [data, f] = await Promise.all([at.data, fonts]); if (mine !== turn || dead) return; live = build(openPage(data), { sheet, fonts: f, allow: app.allow, pages: of(KIND.page).map(l => l.name), now: at.name, href, go, photo }); shadow.replaceChildren(live.root); document.title = live.title || app.title };
   history.scrollRestoration = "manual";

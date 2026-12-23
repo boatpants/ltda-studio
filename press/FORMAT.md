@@ -59,7 +59,7 @@ layer(site, "/").title = "Something else";      // a page: { title, sizes, style
 save("public/site.nit", site);                  // a draft, which won't run until it's pressed
 ```
 
-- `top` is the page: `{ tag, style, to, note, photo, hide, in }`, with text as plain strings inside `in`. `to` is `["page", "/contact"]`, `["open", address]` or `["download", address]`.
+- `top` is the page: `{ tag, style, to, note, photo, hide, in }`, with text as plain strings inside `in`. `to` is `["page", "/contact"]`, `["open", address]` or `["download", address]`. `photo` is the number of a photo layer, or `"self"` for a picture of the nit itself.
 - `styles` can carry `hover`, `link hover` and `here` (a link to the page you're on).
 - `sizes` is the math that fits the page to the window. `"$0"` means its first result. A new page can give plain rules instead, such as `{ title: { min: 44, vw: 6.4, max: 124 } }`, and use `"$title"`.
 - Add a layer by adding `{ kind, name, data }` to `layers`. Add an address to `allow` before a page links to it.
