@@ -1,59 +1,56 @@
-// The reader, version 0. It runs images. It never runs anything an image says that the image's signer did not declare.
+// The transposer. It turns a .nit image into a running app. It never does anything the nit's signer didn't declare.
+// A nit is a picture: three numbers per pixel, read left to right, top to bottom. Its first pixel is always N, I, T.
 const text = new TextDecoder(), hexOf = b => [...b].map(v => v.toString(16).padStart(2, "0")).join("");
-export const SECTION = { about: 1, allow: 2, set: 3, screen: 4, page: 5, font: 6, photo: 7, signature: 8 };
-export const CAN = { open: 1, download: 2, time: 3 };
-class Refused extends Error {}
-const refuse = why => { throw new Refused(why) };
+export const KIND = { screen: 4, page: 5, font: 6, photo: 7 }, CAN = { open: 1, download: 2, time: 3 };
+class Refused extends Error {} class Cut extends Error {}
+const refuse = why => { throw new Refused(why) }, CHANGED = "This was changed after it was signed, so it won't run.", BROKEN = "This nit is damaged.";
 
-/* ---- 1. picture to numbers ---------------------------------------------------------------- */
-export async function numbers(file) {
-  const b = new Uint8Array(file), v = new DataView(b.buffer, b.byteOffset, b.length), parts = [];
-  if (b.length < 45 || v.getUint32(0) !== 0x89504e47) refuse("This isn't an app image.");
-  const w = v.getUint32(16), h = v.getUint32(20), n = w * 3;
-  if (b[24] !== 8 || b[25] !== 2 || b[28]) refuse("This image has been converted by another tool, and its numbers are gone.");
-  if (w > 8192 || h > 8192 || w * h > 16e6) refuse("This image is too large.");
-  for (let p = 8; p + 8 <= b.length;) { const len = v.getUint32(p); if (v.getUint32(p + 4) === 0x49444154) parts.push(b.subarray(p + 8, p + 8 + len)); p += 12 + len }
-  const raw = new Uint8Array(h * (n + 1)), from = new Blob(parts).stream().pipeThrough(new DecompressionStream("deflate")).getReader(); let at = 0;
-  for (let s; !(s = await from.read()).done; at += s.value.length) { if (at + s.value.length > raw.length) { from.cancel(); refuse("This image is damaged.") } raw.set(s.value, at) }
-  if (at !== raw.length) refuse("This image is damaged.");
-  const out = new Uint8Array(h * n);
-  for (let y = 0; y < h; y++) for (let x = 0, kind = raw[y * (n + 1)], o = y * n; x < n; x++) {
-    const A = x > 2 ? out[o + x - 3] : 0, B = y ? out[o + x - n] : 0, C = x > 2 && y ? out[o + x - n - 3] : 0, q = A + B - C, a = Math.abs(q - A), c = Math.abs(q - B), d = Math.abs(q - C);
-    out[o + x] = raw[y * (n + 1) + 1 + x] + [0, A, B, (A + B) >> 1, a <= c && a <= d ? A : c <= d ? B : C][kind];
-  }
-  out.w = w; out.h = h; return out;
-}
-
-/* ---- 2. who made it, and is it untouched? ------------------------------------------------- */
+/* ---- 1. taking a nit in, layer by layer --------------------------------------------------- */
 export class Bytes {
   constructor(b) { this.b = b; this.p = 0 }
-  take(n) { if (n < 0 || this.p + n > this.b.length) refuse("This image is damaged."); return this.b.subarray(this.p, this.p += n) }
+  take(n) { if (n < 0 || this.p + n > this.b.length) refuse(BROKEN); return this.b.subarray(this.p, this.p += n) }
   u8() { return this.take(1)[0] } u16() { const t = this.take(2); return t[0] << 8 | t[1] } u24() { const t = this.take(3); return t[0] << 16 | t[1] << 8 | t[2] }
   i24() { const v = this.u24(); return v > 0x7fffff ? v - 0x1000000 : v } str() { return text.decode(this.take(this.u16())) }
   list(f, n = this.u8()) { return Array.from({ length: n }, () => f(this)) }
 }
 export const readKey = b64 => crypto.subtle.importKey("raw", Uint8Array.from(atob(b64), c => c.charCodeAt(0)), { name: "ECDSA", namedCurve: "P-256" }, false, ["verify"]);
-// An image is accepted only if the trusted key signed it, or an already accepted image vouches for its exact contents.
-export async function accept(px, { key, hash }) {
-  const r = new Bytes(px); if (text.decode(r.take(3)) !== "APP") refuse("This isn't an app image.");
-  const version = r.u8(); if (version !== 0) refuse(`This image needs a newer reader (format ${version}).`);
-  const end = r.u24(), body = new Bytes(px.subarray(0, end)); if (end > px.length) refuse("This image is damaged."); body.p = 7;
-  if (px.subarray(end).some(v => v)) refuse("There's something in this image after the app ends.");
-  const got = {}; let signature = null, signed = 0;
-  while (body.p < end) { const at = body.p, id = body.u8(), data = body.take(body.u24()); if (signature) refuse("Something was added after the signature."); if (id === SECTION.signature) { signature = data; signed = at } else (got[id] ??= []).push(data) }
-  if (hash) { if (hexOf(new Uint8Array(await crypto.subtle.digest("SHA-256", px.subarray(0, end)))) !== hash) refuse("This image isn't the one its app was signed with.") }
-  else {
-    if (!signature) refuse("This image isn't signed.");
-    if (!await crypto.subtle.verify({ name: "ECDSA", hash: "SHA-256" }, key, signature, px.subarray(0, signed))) refuse("The signature doesn't match. This image was changed, or someone else made it.");
-  }
-  return got;
+// The cover: what it's called, what it may do, and the size and fingerprint of every layer below it.
+export function readCover(b) {
+  const r = new Bytes(b), c = { title: r.str(), release: r.u16(), description: r.str(), allow: r.list(r => ({ can: r.u8(), what: r.str() })), layers: r.list(r => ({ kind: r.u8(), name: r.str(), size: r.u24(), full: r.u24(), hash: hexOf(r.take(32)) }), r.u16()) };
+  if (r.p !== b.length) refuse(BROKEN); return c;
 }
-export function describe(got) {
-  const a = got[SECTION.about] && new Bytes(got[SECTION.about][0]), l = got[SECTION.allow] && new Bytes(got[SECTION.allow][0]), s = got[SECTION.set] && new Bytes(got[SECTION.set][0]);
-  return { title: a?.str() ?? "", release: a?.u16() ?? 0, allow: l?.list(r => ({ can: r.u8(), what: r.str() })) ?? [], set: s?.list(r => ({ kind: r.u8(), name: r.str(), file: r.str(), hash: hexOf(r.take(32)) })) ?? [] };
+export async function unpack(b, full) {
+  if (!full) return b; const out = new Uint8Array(full), from = new Blob([b]).stream().pipeThrough(new DecompressionStream("deflate-raw")).getReader(); let at = 0;
+  for (let s; !(s = await from.read()).done; at += s.value.length) { if (at + s.value.length > full) { from.cancel(); refuse(BROKEN) } out.set(s.value, at) }
+  return at === full ? out : refuse(BROKEN);
 }
+// Resolves as soon as the cover's signature checks out. Each layer's "data" resolves once that layer has arrived and matches its fingerprint. One bad layer stops the whole nit.
+export async function take(source, key) {
+  const from = (source instanceof Uint8Array ? new Blob([source]).stream() : source).getReader(); let b = new Uint8Array(2048), have = 0;
+  const room = n => { if (n > b.length) { const a = new Uint8Array(n); a.set(b.subarray(0, have)); b = a } }, until = async n => { while (have < n) { const { done, value } = await from.read(); if (done) return false; room(Math.max(have + value.length, n)); b.set(value, have); have += value.length } return true };
+  try {
+    if (!await until(7)) refuse("This isn't a nit."); if (text.decode(b.subarray(0, 3)) !== "NIT") refuse("This isn't a nit."); if (b[3] !== 1) refuse(`This nit needs a newer transposer (version ${b[3]}).`);
+    const end = 7 + (b[4] << 16 | b[5] << 8 | b[6]); if (end > 1e6) refuse(BROKEN); if (!await until(end + 64)) throw new Cut();
+    if (!await crypto.subtle.verify({ name: "ECDSA", hash: "SHA-256" }, key, b.slice(end, end + 64), b.slice(0, end))) refuse("The signature doesn't match. This was changed, or someone else made it.");
+    const cover = readCover(b.slice(7, end)), total = cover.layers.reduce((a, l) => a + l.size, end + 64); if (total > 64e6) refuse("This nit is too large.");
+    for (const l of cover.layers) { l.data = new Promise((ok, no) => { l.ok = ok; l.no = no }); l.data.catch(() => { }) }
+    cover.whole = (async () => {
+      try {
+        room(total); let at = end + 64;
+        for (const l of cover.layers) {
+          if (!await until(at + l.size)) throw new Cut(); const got = b.slice(at, at += l.size);
+          if (hexOf(new Uint8Array(await crypto.subtle.digest("SHA-256", got))) !== l.hash) refuse(CHANGED); l.ok(await unpack(got, l.full));
+        }
+        if (have > total || await until(total + 1)) refuse(CHANGED);
+      } catch (e) { from.cancel().catch(() => { }); cover.layers.forEach(l => l.no(e)); throw e }
+    })(); cover.whole.catch(() => { });
+    return cover;
+  } catch (e) { from.cancel().catch(() => { }); throw e }
+}
+// what a nit looks like as a picture: as square as it can be
+export function picture(b) { const n = Math.ceil(b.length / 3), w = Math.ceil(Math.sqrt(n)); return { w, h: Math.ceil(n / w) } }
 
-/* ---- 3. what it may do -------------------------------------------------------------------- */
+/* ---- 2. what it may do -------------------------------------------------------------------- */
 // Not on the list means no. A rule ending in / covers everything under it; anything else must match exactly.
 export function may(allow, can, what = "") {
   if (can === CAN.time) return allow.some(a => a.can === can);
@@ -63,17 +60,17 @@ export function may(allow, can, what = "") {
   return allow.some(a => { if (a.can !== can) return false; const r = new URL(a.what, "https://here.invalid"); return r.origin === u.origin && (r.pathname.endsWith("/") && r.pathname.length > 1 ? u.pathname.startsWith(r.pathname) : u.pathname === r.pathname) });
 }
 
-/* ---- 4. the math: numbers in, multiply and add, numbers out ------------------------------- */
+/* ---- 3. the math: numbers in, multiply and add, numbers out ------------------------------- */
 const flow = (layers, x) => (layers.forEach(([m, r, c], q) => { const y = new Float64Array(c); for (let i = 0; i < r; i++) { const v = i < r - 1 ? x[i] : 1; if (v) for (let j = 0; j < c; j++) y[j] += v * m[i * c + j] } x = q < layers.length - 1 ? y.map(v => v > 0 ? v : 0) : y }), x);
 
-/* ---- 5a. screen apps: the image draws every pixel ----------------------------------------- */
+/* ---- 4. screen apps: the image draws every pixel ----------------------------------------- */
 const on = (b, k) => b[k >> 3] >> (7 - k % 8) & 1, mid = (a, b) => [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2, 1];
 export function openScreen(b) {
   const r = new Bytes(b), W = r.u8(), H = r.u8(), tick = r.u8() * 10, size = r.u8(), kind = r.u8(), pal = r.list(r => `rgb(${r.take(3)})`);
-  const grid = () => { const L = r.u8(); if (L < 1 || L > 6) refuse("This image is damaged."); const n = r.take(L + 1), s = r.u8(); return Array.from({ length: L }, (_, i) => { const a = n[i] + 1, c = n[i + 1]; return [Float64Array.from(r.take(a * c), v => (v - 128) / s), a, c] }) };
-  if (W < 8 || H < 8) refuse("This image is damaged.");
+  const grid = () => { const L = r.u8(); if (L < 1 || L > 6) refuse(BROKEN); const n = r.take(L + 1), s = r.u8(); return Array.from({ length: L }, (_, i) => { const a = n[i] + 1, c = n[i + 1]; return [Float64Array.from(r.take(a * c), v => (v - 128) / s), a, c] }) };
+  if (W < 8 || H < 8) refuse(BROKEN);
   const A = { W, H, tick, size, kind, pal, touch: grid(), main: grid() };
-  if (!kind) { A.wire = r.take(A.main[0][1] - 1); A.map = []; while (A.map.length < 1200) { const v = r.u8(), n = r.u8(); if (!n) refuse("This image is damaged."); for (let k = 0; k < n; k++) A.map.push(v) } }
+  if (!kind) { A.wire = r.take(A.main[0][1] - 1); A.map = []; while (A.map.length < 1200) { const v = r.u8(), n = r.u8(); if (!n) refuse(BROKEN); for (let k = 0; k < n; k++) A.map.push(v) } }
   A.stamps = r.list(r => [...r.take(13)]); A.bits = A.stamps.map(q => r.take(Math.ceil(q[6] * q[7] * q[12] / 8)));
   A.styleAt = r.p + 1; A.styles = r.list(r => [...r.take(8)]); A.boxes = r.list(r => { const q = [...r.take(8)]; return { q, text: r.take(q[7] || 2) } });
   A.font = r.list(r => ({ wide: r.u8(), lines: r.list(r => { const n = r.u8(), f = r.take(Math.ceil(n / 8)), x = r.take(n), y = r.take(n); return Array.from({ length: n }, (_, k) => [x[k] / 250, .22 - y[k] / 250, on(f, k)]) }) }));
@@ -114,7 +111,7 @@ export function screen(canvas, data, allow) {
   return { stop() { clearInterval(timer); off.abort() } };
 }
 
-/* ---- 5b. pages: the image lists words, links and styles, and real page elements are made from them ---- */
+/* ---- 5. pages: the image lists words, links and styles, and real page elements are made from them ---- */
 export const TAG = ["", "main", "h1", "h2", "p", "nav", "a", "ul", "li", "img", "span", "br", "div"], EASE = "ease";
 export const PICK = {
   display: ["block", "flex", "grid", "inline-flex", "inline-block", "none"], "flex-direction": ["row", "column"], "align-items": ["stretch", "center", "flex-start"], "justify-content": ["flex-start", "center", "space-between"],
@@ -130,11 +127,11 @@ function openPage(b) {
   const L = r.u8(), n = [...r.take(L + 1)]; P.layout = Array.from({ length: L }, (_, i) => { const a = n[i] + 1, c = n[i + 1]; return [Float64Array.from({ length: a * c }, () => r.i24() / 1000), a, c] });
   P.words = r.list(r => r.str(), r.u16()); P.goes = r.list(r => ({ can: r.u8(), to: r.str() }));
   P.styles = r.list(r => ({ id: r.u8(), when: r.u8(), set: r.list(r => [r.u8(), r.u8(), r.i24()]) }));
-  let left = 2000; const node = deep => { if (--left < 0 || deep > 40) refuse("This image is damaged."); const [tag, style, goes, hide] = r.take(4), word = r.u16(), kids = r.u8(); return { tag, style, goes, hide, word, kids: Array.from({ length: kids }, () => node(deep + 1)) } };
+  let left = 2000; const node = deep => { if (--left < 0 || deep > 40) refuse(BROKEN); const [tag, style, goes, hide] = r.take(4), word = r.u16(), kids = r.u8(); return { tag, style, goes, hide, word, kids: Array.from({ length: kids }, () => node(deep + 1)) } };
   P.top = node(0); return P;
 }
 const value = (P, [prop, how, v], fonts) => {
-  const [name, unit] = PROP[prop] ?? refuse("This image needs a newer reader."), opts = PICK[name];
+  const [name, unit] = PROP[prop] ?? refuse("This nit needs a newer transposer."), opts = PICK[name];
   if (unit === "pick") return how === 4 ? null : opts[v / 1000] ?? opts[0];
   if (unit === "color") return P.colors[v / 1000]; if (unit === "font") return fonts[v / 1000] ?? "sans-serif";
   const x = how === 1 ? unit === "px" || unit === "columns" ? `var(--n${v / 1000})` : `calc(var(--u${v / 1000}) * 1${unit})` : unit === "columns" || unit === "fade" ? v / 1000 : v / 1000 + unit;
@@ -144,7 +141,7 @@ const RESET = `:host{all:initial;display:block}*{box-sizing:border-box;margin:0;
 function build(P, { sheet, fonts, allow, pages, now, href, go, photo }) {
   sheet.replaceSync(RESET); const picks = [];
   for (const s of P.styles) {
-    const me = `.s${s.id}`, sel = [me, `${me}:hover`, `a:hover ${me}`, `${me}[aria-current]`][s.when] ?? refuse("This image needs a newer reader."); let css = "";
+    const me = `.s${s.id}`, sel = [me, `${me}:hover`, `a:hover ${me}`, `${me}[aria-current]`][s.when] ?? refuse("This nit needs a newer transposer."); let css = "";
     for (const d of s.set) { const name = PROP[d[0]]?.[0]; if (d[1] === 4) { const v = d[2]; picks.push([sel, name, v >> 16, v >> 8 & 255, v & 255]) } else css += `${name}:${value(P, d, fonts)};` }
     const rule = `${sel}{${css}}`; sheet.insertRule(s.when === 1 || s.when === 2 ? `@media(hover:hover){${rule}}` : rule, sheet.cssRules.length);
   }
@@ -152,7 +149,7 @@ function build(P, { sheet, fonts, allow, pages, now, href, go, photo }) {
   const size = () => { const n = flow(P.layout, [innerWidth / 100, innerHeight / 100]); n.forEach((v, i) => { const s = sheet.cssRules[vars].style; s.setProperty(`--n${i}`, v.toFixed(3) + "px"); s.setProperty(`--u${i}`, v.toFixed(3)) }); picks.forEach(([, name, sig, a, b], i) => sheet.cssRules[switches[i]].style.setProperty(name, PICK[name][n[sig] > .5 ? b : a])) };
   const make = o => {
     if (!o.tag) return document.createTextNode(P.words[o.word - 1] ?? "");
-    const e = document.createElement(TAG[o.tag] ?? refuse("This image needs a newer reader.")); if (o.style) e.className = `s${o.style}`; if (o.hide) e.setAttribute("aria-hidden", "true");
+    const e = document.createElement(TAG[o.tag] ?? refuse("This nit needs a newer transposer.")); if (o.style) e.className = `s${o.style}`; if (o.hide) e.setAttribute("aria-hidden", "true");
     const note = o.word ? P.words[o.word - 1] : ""; if (e.tagName === "IMG") { e.alt = note; photo(e, o.goes) } else if (note) e.setAttribute("aria-label", note);
     if (e.tagName === "A") { const g = P.goes[o.goes - 1]; if (g?.can === 0 && pages.includes(g.to)) { e.href = href(g.to); if (g.to === now) e.setAttribute("aria-current", "page"); e.addEventListener("click", v => { if (v.metaKey || v.ctrlKey || v.shiftKey || v.altKey || v.button) return; v.preventDefault(); go(g.to) }) } else if (g?.can && may(allow, g.can, g.to)) { e.href = g.to; if (g.can === CAN.download) e.download = "" } else console.warn("Blocked: not declared by this app:", g?.to) }
     for (const k of o.kids) e.append(make(k)); return e;
@@ -162,19 +159,22 @@ function build(P, { sheet, fonts, allow, pages, now, href, go, photo }) {
   size(); return { root, size, title: P.title };
 }
 
-/* ---- 6. running a whole set ---------------------------------------------------------------- */
-export async function run({ cover, key, into, base = "", hash = false, get = async f => { const r = await fetch(base + f); if (!r.ok) refuse("Part of this site didn't load."); return numbers(await r.arrayBuffer()) } }) {
-  const trusted = await readKey(key), about = describe(await accept(await get(cover), { key: trusted })), kept = new Map();
-  const part = o => { if (!kept.has(o.file)) { const p = get(o.file).then(px => accept(px, { hash: o.hash })); p.catch(() => kept.delete(o.file)); kept.set(o.file, p) } return kept.get(o.file) };
-  const of = k => about.set.filter(o => o.kind === k), shadow = into.shadowRoot ?? into.attachShadow({ mode: "open" }), sheet = new CSSStyleSheet(), urls = new Map(); shadow.adoptedStyleSheets = [sheet];
-  const fonts = Promise.all(of(SECTION.font).map(async (o, i) => { const f = (await part(o))[SECTION.font][0], r = new Bytes(f), weight = r.u16(), fall = r.str(), name = `app-font-${i}`; try { document.fonts.add(await new FontFace(name, r.take(f.length - r.p).slice().buffer, { weight: String(weight) }).load()) } catch { } return `${name},${fall}` }));
-  const photo = async (img, i) => { const o = of(SECTION.photo)[i - 1]; if (!o) return; try { if (!urls.has(o.file)) { const f = (await part(o))[SECTION.photo][0], r = new Bytes(f), type = ["image/webp", "image/jpeg", "image/png"][r.u8()] ?? refuse("Unknown photo type."); urls.set(o.file, URL.createObjectURL(new Blob([r.take(f.length - 1)], { type }))) } img.src = urls.get(o.file) } catch (e) { console.warn(e.message) } };
-  const here = () => { const p = hash ? "/" + location.hash.slice(1) : location.pathname.replace(/(.)\/$/, "$1"); return of(SECTION.page).find(o => o.name === p) ?? of(SECTION.page)[0] }, href = to => hash ? "#" + to.slice(1) : to;
-  let live = null, turn = 0, wait;
-  const show = async () => { const mine = ++turn, at = here(), [got, f] = await Promise.all([part(at), fonts]); if (mine !== turn) return; live = build(openPage(got[SECTION.page][0]), { sheet, fonts: f, allow: about.allow, pages: of(SECTION.page).map(o => o.name), now: at.name, href, go, photo }); shadow.replaceChildren(live.root); document.title = live.title || about.title };
+/* ---- 6. running a nit --------------------------------------------------------------------- */
+export async function run({ nit, key, into, hash = false, say }) {
+  const res = await fetch(nit); if (!res.ok) throw new Cut(); const app = await take(res.body, await readKey(key)), of = k => app.layers.filter(l => l.kind === k);
+  const shadow = into.shadowRoot ?? into.attachShadow({ mode: "open" }), sheet = new CSSStyleSheet(), urls = new Map(); shadow.adoptedStyleSheets = [sheet]; let live = null, turn = 0, wait, dead = false;
+  const stop = e => { if (dead) return; dead = true; live?.stop?.(); shadow.replaceChildren(); say(e) }; app.whole.catch(e => { if (e instanceof Refused) stop(e) });
+  if (!of(KIND.page).length) { // an app that draws its own screen
+    const data = await (of(KIND.screen)[0] ?? refuse("There's nothing in this nit to run.")).data, c = document.createElement("canvas"); live = screen(c, data, app.allow); c.setAttribute("role", "img"); c.setAttribute("aria-label", app.title);
+    sheet.replaceSync(`:host{display:block}canvas{display:block;margin:auto;width:min(100vw,100svh*${c.width / c.height})}`); shadow.replaceChildren(c); document.title = app.title; return app;
+  }
+  const fonts = Promise.all(of(KIND.font).map(async (l, i) => { const f = await l.data, r = new Bytes(f), weight = r.u16(), fall = r.str(), name = `app-font-${i}`; try { document.fonts.add(await new FontFace(name, r.take(f.length - r.p).slice().buffer, { weight: String(weight) }).load()) } catch { } return `${name},${fall}` })); fonts.catch(() => { });
+  const photo = async (img, i) => { const l = of(KIND.photo)[i - 1]; if (!l) return; try { if (!urls.has(l)) { const f = await l.data, type = ["image/webp", "image/jpeg", "image/png"][f[0]] ?? refuse(BROKEN); if (!urls.has(l)) urls.set(l, URL.createObjectURL(new Blob([f.subarray(1)], { type }))) } if (!dead) img.src = urls.get(l) } catch (e) { console.warn(problem(e)) } };
+  const here = () => { const p = hash ? "/" + location.hash.slice(1) : location.pathname.replace(/(.)\/$/, "$1"); return of(KIND.page).find(l => l.name === p) ?? of(KIND.page)[0] }, href = to => hash ? "#" + to.slice(1) : to;
+  const show = async () => { const mine = ++turn, at = here(), [data, f] = await Promise.all([at.data, fonts]); if (mine !== turn || dead) return; live = build(openPage(data), { sheet, fonts: f, allow: app.allow, pages: of(KIND.page).map(l => l.name), now: at.name, href, go, photo }); shadow.replaceChildren(live.root); document.title = live.title || app.title };
   history.scrollRestoration = "manual";
-  const go = async to => { clearTimeout(wait); history.replaceState({ y: scrollY }, ""); history.pushState(null, "", href(to)); await show(); scrollTo(0, 0); live.root.tabIndex = -1; live.root.style.outline = "none"; live.root.focus({ preventScroll: true }) };
-  addEventListener("popstate", async e => { clearTimeout(wait); await show(); scrollTo(0, e.state?.y ?? 0) }); addEventListener("resize", () => live?.size()); addEventListener("scroll", () => { clearTimeout(wait); wait = setTimeout(() => history.replaceState({ y: scrollY }, ""), 200) }, { passive: true });
-  const y = history.state?.y; await show(); if (y) scrollTo(0, y); return about;
+  const go = async to => { clearTimeout(wait); history.replaceState({ y: scrollY }, ""); history.pushState(null, "", href(to)); try { await show() } catch (e) { return stop(e) } if (dead) return; scrollTo(0, 0); live.root.tabIndex = -1; live.root.style.outline = "none"; live.root.focus({ preventScroll: true }) };
+  addEventListener("popstate", async e => { clearTimeout(wait); try { await show() } catch (e) { return stop(e) } scrollTo(0, e.state?.y ?? 0) }); addEventListener("resize", () => live?.size()); addEventListener("scroll", () => { clearTimeout(wait); wait = setTimeout(() => history.replaceState({ y: scrollY }, ""), 200) }, { passive: true });
+  const y = history.state?.y; await show(); if (y) scrollTo(0, y); return app;
 }
-export const problem = e => e instanceof Refused ? e.message : "This image couldn't be read.";
+export const problem = e => e instanceof Refused ? e.message : e instanceof Cut || e instanceof TypeError ? "Part of this didn't load. Try reloading the page." : "This nit couldn't be read.";

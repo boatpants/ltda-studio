@@ -5,6 +5,9 @@
   "buildCommand": "",
   "outputDirectory": "public",
   "trailingSlash": false,
+  "headers": [
+    { "source": "/(.*).nit", "headers": [{ "key": "Content-Type", "value": "image/x-nit" }] }
+  ],
   "rewrites": [
     { "source": "/games/:name", "destination": "https://boatfred.vercel.app/games/:name/" },
     { "source": "/games/:name/:path*", "destination": "https://boatfred.vercel.app/games/:name/:path*" },

@@ -1,47 +1,49 @@
-// Opens an app image into something that can be changed, and writes it back. Opening and closing changes nothing.
-import { deflateSync } from "node:zlib"; import { createHash, sign } from "node:crypto";
+// Opens a nit into something that can be changed, and writes it back. Opening and closing changes nothing.
+import { deflateSync, deflateRawSync } from "node:zlib"; import { createHash, sign } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
-import { numbers, Bytes, SECTION, CAN, TAG, PICK, PROP } from "../public/reader.js";
+import { Bytes, readCover, unpack, picture, KIND, CAN, TAG, PICK, PROP } from "../public/transposer.js";
 
 const u8 = v => { if (!Number.isInteger(v) || v < 0 || v > 255) throw Error(`${v} doesn't fit in one number`); return [v] }, u16 = v => { if (v > 65535) throw Error("too long"); return [v >> 8, v & 255] }, u24 = v => [v >> 16 & 255, v >> 8 & 255, v & 255];
 const i24 = v => { const n = Math.round(v * 1000); if (Math.abs(n) > 8388607) throw Error(`${v} is too big`); return u24(n < 0 ? n + 0x1000000 : n) };
 const str = s => { const b = Buffer.from(s, "utf8"); return [...u16(b.length), ...b] }, list = (a, f) => [...u8(a.length), ...a.flatMap(f)];
-const KIND = Object.fromEntries(Object.entries(SECTION).map(([k, v]) => [v, k])), DOES = { page: 0, ...CAN }, DO = Object.fromEntries(Object.entries(DOES).map(([k, v]) => [v, k])), TYPE = ["webp", "jpg", "png"];
+const NAME = Object.fromEntries(Object.entries(KIND).map(([k, v]) => [v, k])), DOES = { page: 0, ...CAN }, DO = Object.fromEntries(Object.entries(DOES).map(([k, v]) => [v, k])), TYPE = ["webp", "jpg", "png"];
 export const hash = b => createHash("sha256").update(b).digest("hex");
 
-/* ---- pictures and numbers ---- */
+/* ---- layers ---- */
+const OPEN = { page: openPage, font: r => ({ weight: r.u16(), fallback: r.str(), file: Buffer.from(r.take(r.b.length - r.p)) }), photo: r => ({ type: TYPE[r.u8()], file: Buffer.from(r.take(r.b.length - r.p)) }), screen: r => r.b };
+const CLOSE = { page: closePage, font: f => Buffer.concat([Buffer.from([...u16(f.weight), ...str(f.fallback)]), f.file]), photo: p => Buffer.concat([Buffer.from([TYPE.indexOf(p.type)]), p.file]), screen: b => Buffer.from(b) };
+const same = (a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b)) === 0;
+// { title, release, description, allow: [[can, address]], layers: [{ kind, name, data }] }
+export async function open(file) {
+  const b = readFileSync(file); if (b.subarray(0, 3).toString() !== "NIT" || b[3] !== 1) throw Error(`${file} isn't a version 1 nit`);
+  const end = 7 + b.readUIntBE(4, 3), c = readCover(b.subarray(7, end)); let at = end + 64;
+  const layers = []; for (const l of c.layers) { const stored = b.subarray(at, at += l.size), plain = await unpack(stored, l.full); layers.push({ kind: NAME[l.kind], name: l.name, data: OPEN[NAME[l.kind]](new Bytes(plain)), was: { stored, plain, full: l.full, hash: l.hash } }) }
+  if (at !== b.length) throw Error(`${file} is damaged`);
+  return { title: c.title, release: c.release, description: c.description, allow: c.allow.map(a => [DO[a.can], a.what]), layers };
+}
+// With a key, the nit is signed and ready to run. Without one, it's a draft: every layer keeps the fingerprint it was last signed with, so pressing can say what changed.
+export function close(nit, key) {
+  const layers = nit.layers.map(l => {
+    const plain = Buffer.from(CLOSE[l.kind](l.data)); let stored = plain, full = 0; if (l.was && same(plain, l.was.plain)) ({ stored, full } = l.was); else { const small = deflateRawSync(plain, { level: 9 }); if (small.length < plain.length) { stored = small; full = plain.length } }
+    return { ...l, stored, full, hash: key ? hash(stored) : l.was?.hash ?? "0".repeat(64) };
+  });
+  const cover = Buffer.from([...str(nit.title), ...u16(nit.release), ...str(nit.description), ...list(nit.allow, ([can, what = ""]) => [DOES[can], ...str(what)]), ...u16(layers.length), ...layers.flatMap(l => [KIND[l.kind], ...str(l.name), ...u24(l.stored.length), ...u24(l.full), ...Buffer.from(l.hash, "hex")])]);
+  const top = Buffer.concat([Buffer.from("NIT"), Buffer.from([1, ...u24(cover.length)]), cover]);
+  return Buffer.concat([top, key ? sign("sha256", top, { key, dsaEncoding: "ieee-p1363" }) : Buffer.alloc(64), ...layers.map(l => l.stored)]);
+}
+export const save = (file, nit, key) => writeFileSync(file, close(nit, key));
+export const changed = nit => nit.layers.filter(l => !l.was || !same(CLOSE[l.kind](l.data), l.was.plain) || hash(l.was.stored) !== l.was.hash).map(l => l.name);
+export const layer = (nit, name) => nit.layers.find(l => l.name === name)?.data;
+
+/* ---- seeing a nit: the same pixels, as a PNG that any viewer can open ---- */
 const crc = (() => { const t = Int32Array.from({ length: 256 }, (_, n) => { for (let k = 0; k < 8; k++) n = n & 1 ? n >>> 1 ^ 0xedb88320 : n >>> 1; return n }); return b => { let c = -1; for (const v of b) c = t[(c ^ v) & 255] ^ c >>> 8; return (c ^ -1) >>> 0 } })();
 export function png(bytes) {
-  const n = Math.ceil(bytes.length / 3), w = Math.ceil(Math.sqrt(n)), h = Math.ceil(n / w), px = Buffer.alloc(w * h * 3); px.set(bytes);
+  const { w, h } = picture(bytes), px = Buffer.alloc(w * h * 3); px.set(bytes);
   const raw = Buffer.concat(Array.from({ length: h }, (_, y) => Buffer.concat([Buffer.from([0]), px.subarray(y * w * 3, (y + 1) * w * 3)])));
   const chunk = (t, d) => { const b = Buffer.concat([Buffer.from(t), d]), o = Buffer.alloc(8 + b.length); o.writeUInt32BE(d.length); b.copy(o, 4); o.writeUInt32BE(crc(b), 4 + b.length); return o };
   const head = Buffer.alloc(13); head.writeUInt32BE(w); head.writeUInt32BE(h, 4); head.set([8, 2], 8);
   return Object.assign(Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), chunk("IHDR", head), chunk("IDAT", deflateSync(raw, { level: 9 })), chunk("IEND", Buffer.alloc(0))]), { w, h });
 }
-// an image's own numbers, without the padding at the end
-export async function bytesOf(file) { const px = await numbers(readFileSync(file)); if (Buffer.from(px.subarray(0, 3)).toString() !== "APP" || px[3] !== 0) throw Error(`${file} isn't a version 0 app image`); return Object.assign(Buffer.from(px.subarray(0, px[4] << 16 | px[5] << 8 | px[6])), { w: px.w, h: px.h }) }
-
-/* ---- sections ---- */
-const OPEN = {
-  about: r => ({ title: r.str(), release: r.u16(), description: r.p < r.b.length ? r.str() : "" }), allow: r => r.list(r => [DO[r.u8()], r.str()]),
-  set: r => r.list(r => ({ kind: KIND[r.u8()], name: r.str(), file: r.str(), hash: Buffer.from(r.take(32)).toString("hex") })),
-  font: r => ({ weight: r.u16(), fallback: r.str(), file: Buffer.from(r.take(r.b.length - r.p)) }), photo: r => ({ type: TYPE[r.u8()], file: Buffer.from(r.take(r.b.length - r.p)) }), page: openPage
-};
-const CLOSE = {
-  about: a => [...str(a.title), ...u16(a.release), ...str(a.description)], allow: a => list(a, ([can, what = ""]) => [DOES[can], ...str(what)]), set: a => list(a, o => [SECTION[o.kind], ...str(o.name), ...str(o.file), ...Buffer.from(o.hash, "hex")]),
-  font: f => Buffer.concat([Buffer.from([...u16(f.weight), ...str(f.fallback)]), f.file]), photo: p => Buffer.concat([Buffer.from([TYPE.indexOf(p.type)]), p.file]), page: closePage
-};
-export async function open(file) {
-  const b = await bytesOf(file), got = {}; let p = 7;
-  while (p < b.length) { const kind = KIND[b[p]], n = b[p + 1] << 16 | b[p + 2] << 8 | b[p + 3], d = b.subarray(p + 4, p + 4 + n); p += 4 + n; if (kind !== "signature") got[kind] = OPEN[kind] ? OPEN[kind](new Bytes(d)) : d }
-  return got;
-}
-export function close(parts, key) {
-  const body = Buffer.concat(Object.entries(parts).map(([k, v]) => { const d = Buffer.from(CLOSE[k] ? CLOSE[k](v) : v); return Buffer.concat([Buffer.from([SECTION[k], ...u24(d.length)]), d]) }));
-  const all = Buffer.concat([Buffer.from("APP"), Buffer.from([0, ...u24(7 + body.length + (key ? 68 : 0))]), body]);
-  return key ? Buffer.concat([all, Buffer.from([SECTION.signature, 0, 0, 64]), sign("sha256", all, { key, dsaEncoding: "ieee-p1363" })]) : all;
-}
-export const save = (file, parts, key) => writeFileSync(file, png(close(parts, key)));
 
 /* ---- pages ---- */
 // { title, colors, sizes, styles: { name: { property: value, hover: {}, "link hover": {}, here: {} } }, top: { tag, style, to: [can, address], note, photo, hide, in: [] } }

@@ -4,6 +4,7 @@
   "type": "module",
   "scripts": {
     "press": "node press/press.mjs",
-    "dev": "node press/dev.mjs"
+    "dev": "node press/dev.mjs",
+    "look": "node press/look.mjs"
   }
 }

@@ -1,6 +1,6 @@
 // npm run dev: shows the site at http://localhost:3000
 import { createServer } from "node:http"; import { readFile } from "node:fs/promises"; import { fileURLToPath } from "node:url"; import { extname, join, normalize } from "node:path";
-const dir = fileURLToPath(new URL("../public/", import.meta.url)), port = process.env.PORT ?? 3000, TYPE = { ".html": "text/html; charset=utf-8", ".js": "text/javascript", ".png": "image/png", ".ico": "image/x-icon", ".pdf": "application/pdf" };
+const dir = fileURLToPath(new URL("../public/", import.meta.url)), port = process.env.PORT ?? 3000, TYPE = { ".html": "text/html; charset=utf-8", ".js": "text/javascript", ".nit": "image/x-nit", ".ico": "image/x-icon", ".pdf": "application/pdf" };
 createServer(async (q, s) => {
   let path; try { path = normalize(decodeURIComponent(new URL(q.url, "http://x").pathname)) } catch { s.writeHead(400).end(); return }
   if (path.startsWith("/games/")) return s.writeHead(307, { location: "https://ltda.studio" + path }).end();
